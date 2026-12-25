@@ -955,7 +955,8 @@ func _make_animations_local(anim_player: AnimationPlayer):
 				var file_name = file_names[anim_name]
 				var usable = RegEx.create_from_string("[/:,\\[]").search(file_name) == null
 				local_library.add_animation(file_name if usable else anim_name, local_animation)
-				if anim_name != "RESET":
+				# Godot can add a RESET pose of its own.
+				if anim_name != "RESET" or (_requested_animations != null and "RESET" in _requested_animations):
 					_imported_animations.append(file_name)
 		
 		# 移除旧库并添加新的本地库
@@ -965,16 +966,20 @@ func _make_animations_local(anim_player: AnimationPlayer):
 	print("Animations converted to local: ", _imported_animations.size())
 
 # Godot replaces characters it reserves and cuts a "_loop" or "_cycle" ending after turning
-# looping on. Returns the requested name each imported one stands for, or its own name.
+# looping on. Returns the requested name each imported one stands for. A name keeps Godot's
+# form when more than one could match, so that no animation replaces another.
 func _file_animation_names(animation_names: Array) -> Dictionary:
-	var renamed := {}
-	for requested in _requested_animations if _requested_animations != null else []:
-		if requested not in animation_names:
-			renamed[_plain_animation_name(requested)] = requested
+	var requested: Array = _requested_animations if _requested_animations != null else []
+	var lost = requested.filter(func(n): return n not in animation_names)
+	var changed = animation_names.filter(func(n): return n not in requested)
 	var file_names := {}
 	for anim_name in animation_names:
-		var known = _requested_animations == null or anim_name in _requested_animations
-		file_names[anim_name] = str(anim_name) if known else renamed.get(_plain_animation_name(anim_name), str(anim_name))
+		file_names[anim_name] = str(anim_name)
+		if anim_name in changed:
+			var same = func(n): return _plain_animation_name(n) == _plain_animation_name(anim_name)
+			var matches = lost.filter(same)
+			if matches.size() == 1 and changed.filter(same).size() == 1:
+				file_names[anim_name] = matches[0]
 	return file_names
 
 func _plain_animation_name(anim_name: String) -> String:

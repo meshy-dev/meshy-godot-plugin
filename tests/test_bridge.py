@@ -198,6 +198,13 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(len(model["animations"]), 3)
         self.assertLessEqual({"walk", "run_loop"}, set(model["animations"]))
 
+    def test_similar_names_do_not_replace_each_other(self):
+        names = ["Walk.Forward", "Walk._Forward", "RESET"]
+        result = self.import_model(make_glb(names), name="Similar", animation_names=names)
+        self.assertEqual(result["imported_animation_count"], 3)
+        self.assertIn("RESET", result["imported_animations"])
+        self.assertEqual(len(self.saved_models()["Meshy_Similar"]["animations"]), 3)
+
     def test_missing_animations_show_in_the_counts(self):
         result = self.import_model(make_glb(["walk"]), animation_names=["walk", "run"])
         self.assertEqual((result["imported_animation_count"], result["expected_animation_count"]), (1, 2))
