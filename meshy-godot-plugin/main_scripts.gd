@@ -1,6 +1,8 @@
 @tool
 extends CenterContainer
 
+const ImportResults = preload("import_results.gd")
+
 var bridge_running = false
 var tcp_server: TCPServer
 # Connections still receiving their request: [{peer, buf, since}]. Each request
@@ -15,6 +17,14 @@ const MAX_REQUEST_BYTES := 1048576
 const DOWNLOAD_TIMEOUT_SEC := 90.0
 const HTTP_REASONS := {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 408: "Request Timeout", 409: "Conflict", 413: "Payload Too Large", 415: "Unsupported Media Type", 500: "Internal Server Error", 502: "Bad Gateway"}
 var editor_interface: EditorInterface
+var _plugin_version := ""
+var _import_results := ImportResults.new()
+# The import being recognized or added to the scene, "" when there is none.
+var _import_id := ""
+# The names the request says the file holds, or null when it did not say. An empty
+# list means a rig without animations.
+var _requested_animations = null
+var _imported_animations: Array[String] = []
 
 # --- Download / import progress toast (bottom-right editor overlay) ---
 var _active_download: HTTPRequest = null
@@ -26,6 +36,9 @@ var _progress_hide_at_msec: int = 0
 
 func _ready():
 	tcp_server = TCPServer.new()
+	var config := ConfigFile.new()
+	config.load(get_script().resource_path.get_base_dir().path_join("plugin.cfg"))
+	_plugin_version = config.get_value("plugin", "version", "")
 	
 	# 检查editor_interface是否已初始化
 	print("_ready: editor_interface initialization status: ", editor_interface != null)
@@ -269,24 +282,27 @@ func _handle_http_request(peer: StreamPeerTCP, head: String, body: String):
 		return
 	
 	var method = request_line[0]
-	var path = request_line[1]
+	var path = request_line[1].get_slice("?", 0)
 	# print("HTTP request: ", method, " ", path)
 
 	var response = {}
 	
 	# handle request
-	if method == "GET" and (path == "/status" or path == "/ping"):
+	if method == "OPTIONS":
+		_send_cors_headers(peer)
+	elif method == "GET" and path == "/import_result":
+		_send_import_result(peer, _get_header(head, "origin"), request_line[1])
+	elif method == "GET" and (path == "/status" or path == "/ping"):
 		# return status info
 		response = {
 			"status": "ok",
 			"dcc": "godot",
-			"version": Engine.get_version_info().string
+			"version": Engine.get_version_info().string,
+			"plugin_version": _plugin_version
 		}
 		_send_json_response(peer, response, 200)
 	elif  path == "/import":
-		if method == "OPTIONS":
-			_send_cors_headers(peer)
-		elif method == "POST":
+		if method == "POST":
 			var origin = _get_header(head, "origin")
 			if origin != null and not _origin_allowed(origin):
 				_send_json_response(peer, {"status": "error", "message": "origin not allowed"}, 403)
@@ -297,7 +313,7 @@ func _handle_http_request(peer: StreamPeerTCP, head: String, body: String):
 				_send_json_response(peer, {"status": "error", "message": "request body must be a JSON object"}, 400)
 			elif not (url is String and (url.begins_with("http://") or url.begins_with("https://"))):
 				_send_json_response(peer, {"status": "error", "message": "url must be an http(s) URL"}, 400)
-			elif _import_peer or _active_download or not _pending_import_path.is_empty():
+			elif _import_peer or _active_download or _import_id != "":
 				# One import at a time: the download/import pipeline state is single-slot.
 				_send_json_response(peer, {"status": "error", "message": "another import is in progress"}, 409)
 			else:
@@ -333,8 +349,26 @@ func _origin_allowed(origin: String) -> bool:
 
 func _reply_import(status_code: int, message: String) -> void:
 	if _import_peer:
-		_send_json_response(_import_peer, {"status": "ok" if status_code == 200 else "error", "message": message}, status_code)
+		var response = {"status": "ok" if status_code == 200 else "error", "message": message}
+		if status_code == 200:
+			response["import_id"] = _import_id
+		_send_json_response(_import_peer, response, status_code)
 	_import_peer = null
+
+func _send_import_result(peer: StreamPeerTCP, origin: Variant, target: String) -> void:
+	# Results hold names the user may have written, so other sites must not read them.
+	if origin != null and not _origin_allowed(origin):
+		_send_json_response(peer, {"status": "error", "message": "origin not allowed"}, 403, "https://www.meshy.ai")
+		return
+	var allowed_origin = origin if origin != null else "https://www.meshy.ai"
+	var id := RegEx.create_from_string("[?&]id=([A-Za-z0-9_-]{1,64})(&|$)").search(target)
+	var result = _import_results.fetch(id.get_string(1)) if id else null
+	if not id:
+		_send_json_response(peer, {"status": "error", "message": "missing or invalid id"}, 400, allowed_origin)
+	elif result == null:
+		_send_json_response(peer, {"status": "error", "message": "import not found"}, 404, allowed_origin)
+	else:
+		_send_json_response(peer, result, 200, allowed_origin)
 
 func _send_cors_headers(client):
 	var response = "HTTP/1.1 200 OK\r\n"
@@ -347,11 +381,11 @@ func _send_cors_headers(client):
 	
 	client.put_data(response.to_utf8_buffer())
 
-func _send_json_response(client, data, status_code = 200):
+func _send_json_response(client, data, status_code = 200, allowed_origin = "*"):
 	var json = JSON.stringify(data)
 	var response = "HTTP/1.1 %d %s\r\n" % [status_code, HTTP_REASONS.get(status_code, "Error")]
 	response += "Content-Type: application/json\r\n"
-	response += "Access-Control-Allow-Origin: *\r\n"
+	response += "Access-Control-Allow-Origin: %s\r\n" % allowed_origin
 	response += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
 	response += "Access-Control-Allow-Headers: *\r\n"
 	response += "Content-Length: " + str(json.to_utf8_buffer().size()) + "\r\n"
@@ -417,7 +451,7 @@ func _make_unique_dir(parent_dir: String, base_name: String) -> String:
 	return parent_dir.path_join(candidate)
 
 func _download_and_import_file(json_payload):
-	print("Starting file download: ", json_payload.url, " format: ", json_payload.get("format"))
+	print("Starting file download")
 	
 	# download file
 	var http = HTTPRequest.new()
@@ -516,6 +550,10 @@ func _on_download_completed(result, response_code, headers, body, json_payload):
 			# node to match its folder exactly (including any _1/_2 suffix).
 			_pending_import_name = unique_name
 
+			_import_id = _import_results.create()
+			var names = json_payload.get("animation_names")
+			_requested_animations = names if names is Array and names.all(func(n): return n is String) else null
+
 			_show_progress("Meshy · Importing", "Processing model…", -1.0)
 			_reply_import(200, "File downloaded, importing into Godot")
 
@@ -538,7 +576,7 @@ var _import_check_timer: Timer = null
 
 # 修改_wait_for_file_recognition函数，使用Timer而不是await（避免脚本重载问题）
 func _wait_for_file_recognition(file_path: String) -> void:
-	print("Waiting for file recognition: ", file_path)
+	print("Waiting for file recognition")
 	
 	# 存储待导入的文件路径
 	_pending_import_path = file_path
@@ -585,7 +623,7 @@ func _on_import_check_timeout() -> void:
 	
 	# 检查文件是否已被识别
 	if ResourceLoader.exists(_pending_import_path):
-		print("File recognized: ", _pending_import_path)
+		print("File recognized")
 		var path_to_import = _pending_import_path
 		_pending_import_path = ""
 		
@@ -627,8 +665,28 @@ func _continue_import(file_path: String) -> void:
 	}
 	
 	# 导入模型
-	_import_model(file_path, json_payload)
-	_finish_progress("Imported: " + name)
+	_import_results.update(_import_id, {"status": "importing"})
+	_imported_animations.clear()
+	var error = await _import_model(file_path, json_payload)
+	if error == "" and not _pending_import_path.is_empty():
+		return # A zip was unpacked; the import goes on with the model it held.
+
+	if error == "":
+		var result = {"status": "ok", "imported_animations": _imported_animations.duplicate(), "imported_animation_count": _imported_animations.size()}
+		if _requested_animations != null:
+			result["expected_animation_count"] = _requested_animations.size()
+			var missing = _requested_animations.filter(func(n): return n not in _imported_animations).size()
+			if missing > 0:
+				push_warning("Meshy: %d of %d animations are missing" % [missing, _requested_animations.size()])
+		_import_results.update(_import_id, result)
+		_finish_progress("Imported: " + name)
+	else:
+		# A script error during the import leaves null instead of a message.
+		var message = error if error is String else "Godot could not import the model"
+		print("ERROR: Import failed: ", message)
+		_import_results.update(_import_id, {"status": "error", "message": message})
+		_finish_progress("Import failed")
+	_import_id = ""
 
 # Detect fbx / glb / zip from the file's leading magic bytes; "" if unsupported.
 func _detect_format(magic_bytes: PackedByteArray) -> String:
@@ -650,13 +708,13 @@ func _detect_format(magic_bytes: PackedByteArray) -> String:
 				detected_format = "zip"
 	return detected_format
 
+# The import functions return "" on success, or a message that is safe to send back to Meshy.
 func _import_model(file_path, json_payload):
-	print("Preparing to detect and import model: ", file_path)
+	print("Preparing to detect and import model")
 	
 	var file = FileAccess.open(file_path, FileAccess.READ)
 	if not file:
-		print("ERROR: Cannot open file for type detection: ", file_path)
-		return
+		return "cannot open the model file"
 		
 	# 读取文件头部的魔数 (读取更多字节以检测FBX)
 	var magic_bytes = file.get_buffer(21) # FBX magic number is 21 bytes long
@@ -665,29 +723,26 @@ func _import_model(file_path, json_payload):
 	var detected_format = _detect_format(magic_bytes)
 	
 	if detected_format.is_empty():
-		print("ERROR: Unknown or unsupported file format. Magic bytes: ", magic_bytes.hex_encode())
-		return
+		return "unsupported file format"
 
 	print("Detected file format: ", detected_format)
 	
 	# 使用检测到的格式进行处理
 	match detected_format:
 		"glb", "gltf": # 仍然处理 gltf 以防万一，尽管魔数是 glb
-			_import_gltf(file_path, json_payload.name)
+			return _import_gltf(file_path, json_payload.name)
 		"fbx":
-			_import_fbx(file_path, json_payload.name)
+			return await _import_fbx(file_path, json_payload.name)
 		"zip":
-			_import_zip(file_path, json_payload.name)
-		_:
-			print("Unsupported format (logical error): ", detected_format)
+			return _import_zip(file_path, json_payload.name)
+	return "unsupported file format"
 
 func _import_gltf(file_path, name):
 	print("Starting GLTF/GLB import")
 	
 	# 检查编辑器接口
 	if not editor_interface:
-		print("ERROR: editor_interface is null")
-		return
+		return "the Godot editor is not available"
 		
 	# 检查场景根，如果没有打开的场景则创建一个新场景
 	var edited_scene_root = editor_interface.get_edited_scene_root()
@@ -695,8 +750,7 @@ func _import_gltf(file_path, name):
 		print("No open scene, creating a new 3D scene...")
 		edited_scene_root = _create_new_3d_scene()
 		if not edited_scene_root:
-			print("ERROR: Failed to create new scene")
-			return
+			return "cannot create a scene for the model"
 		
 	print("Scene root node: ", edited_scene_root.name)
 	
@@ -709,7 +763,7 @@ func _import_gltf(file_path, name):
 	container.owner = edited_scene_root
 	
 	# 使用ResourceLoader加载场景
-	print("Loading model: ", file_path)
+	print("Loading model")
 	var resource = ResourceLoader.load(file_path, "", ResourceLoader.CACHE_MODE_REUSE)
 	
 	if resource:
@@ -730,13 +784,14 @@ func _import_gltf(file_path, name):
 			# 将实例保存为场景中的本地资源
 			print("Converting instance to local resource")
 			scene_instance.owner = edited_scene_root
+			# Still linked to its file, the saved scene would load the model twice.
+			scene_instance.scene_file_path = ""
 			
 			# 将动画和材质等资源转为本地
 			_make_resources_local(scene_instance)
 		else:
-			print("Resource is not PackedScene type, cannot instantiate")
 			container.queue_free()
-			return
+			return "the file is not a model scene"
 	else:
 		print("Resource loading failed, attempting with GLTFDocument")
 		
@@ -758,13 +813,12 @@ func _import_gltf(file_path, name):
 				
 				print("GLTFDocument import successful")
 			else:
-				print("ERROR: Scene generation failed")
 				container.queue_free()
-				return
+				return "Godot could not build a scene from the file"
 		else:
 			print("GLTF/GLB import failed, error code: ", error)
 			container.queue_free()
-			return
+			return "Godot could not read the glb file"
 	
 	# 通知编辑器刷新和选择新节点
 	editor_interface.get_selection().clear()
@@ -773,15 +827,15 @@ func _import_gltf(file_path, name):
 	# 标记场景为已修改，以便保存
 	edited_scene_root.set_meta("__editor_changed", true)
 	
-	print("GLTF/GLB import successful: ", file_path)
+	print("GLTF/GLB import successful")
+	return ""
 
 func _import_fbx(file_path, name):
 	print("Starting FBX import")
 	
 	# 检查编辑器接口
 	if not editor_interface:
-		print("ERROR: editor_interface is null")
-		return
+		return "the Godot editor is not available"
 		
 	# 检查场景根，如果没有打开的场景则创建一个新场景
 	var edited_scene_root = editor_interface.get_edited_scene_root()
@@ -789,8 +843,7 @@ func _import_fbx(file_path, name):
 		print("No open scene, creating a new 3D scene...")
 		edited_scene_root = _create_new_3d_scene()
 		if not edited_scene_root:
-			print("ERROR: Failed to create new scene")
-			return
+			return "cannot create a scene for the model"
 		
 	print("Scene root node: ", edited_scene_root.name)
 	
@@ -803,7 +856,7 @@ func _import_fbx(file_path, name):
 	container.owner = edited_scene_root
 	
 	# 使用ResourceLoader加载场景
-	print("Loading model: ", file_path)
+	print("Loading model")
 	# Godot 4.x has native FBX import support
 	
 	var resource = null
@@ -838,17 +891,17 @@ func _import_fbx(file_path, name):
 			# 将实例保存为场景中的本地资源
 			print("Converting instance to local resource")
 			scene_instance.owner = edited_scene_root
+			# Still linked to its file, the saved scene would load the model twice.
+			scene_instance.scene_file_path = ""
 			
 			# 将动画和材质等资源转为本地
 			_make_resources_local(scene_instance)
 		else:
-			print("Resource is not PackedScene type, cannot instantiate")
 			container.queue_free()
-			return
+			return "the file is not a model scene"
 	else:
-		print("FBX import failed: Could not load resource (max retries reached). Please ensure FBX importer is correctly set up or the file is valid.")
 		container.queue_free()
-		return
+		return "Godot could not import the FBX file; check that its FBX importer is set up"
 	
 	# 通知编辑器刷新和选择新节点
 	editor_interface.get_selection().clear()
@@ -857,12 +910,18 @@ func _import_fbx(file_path, name):
 	# 标记场景为已修改，以便保存
 	edited_scene_root.set_meta("__editor_changed", true)
 	
-	print("FBX import successful: ", file_path)
+	print("FBX import successful")
+	return ""
 
 # 将节点及其子节点中的所有资源转为本地资源
 func _make_resources_local(node):
 	# 检查并处理动画播放器
 	if node is AnimationPlayer:
+		if _requested_animations == []:
+			# Whatever a rig without animations holds is a placeholder.
+			node.get_parent().remove_child(node)
+			node.queue_free()
+			return
 		_make_animations_local(node)
 	
 	# 处理网格实例
@@ -886,20 +945,46 @@ func _make_animations_local(anim_player: AnimationPlayer):
 		# 制作库的副本
 		var local_library = AnimationLibrary.new()
 		var animation_names = library.get_animation_list()
+		var file_names = _file_animation_names(animation_names)
 		
 		for anim_name in animation_names:
 			var animation = library.get_animation(anim_name)
 			if animation:
 				# 制作动画的副本
 				var local_animation = animation.duplicate()
-				local_library.add_animation(anim_name, local_animation)
-				print("Animation converted to local: ", lib_name + "/" + anim_name if lib_name else anim_name)
+				var file_name = file_names[anim_name]
+				var usable = RegEx.create_from_string("[/:,\\[]").search(file_name) == null
+				local_library.add_animation(file_name if usable else anim_name, local_animation)
+				# Godot can add a RESET pose of its own.
+				if anim_name != "RESET" or (_requested_animations != null and "RESET" in _requested_animations):
+					_imported_animations.append(file_name)
 		
 		# 移除旧库并添加新的本地库
 		anim_player.remove_animation_library(lib_name)
 		anim_player.add_animation_library(lib_name, local_library)
 	
-	print("All animations converted to local")
+	print("Animations converted to local: ", _imported_animations.size())
+
+# Godot replaces characters it reserves and cuts a "_loop" or "_cycle" ending after turning
+# looping on. Returns the requested name each imported one stands for. A name keeps Godot's
+# form when more than one could match, so that no animation replaces another.
+func _file_animation_names(animation_names: Array) -> Dictionary:
+	var requested: Array = _requested_animations if _requested_animations != null else []
+	var lost = requested.filter(func(n): return n not in animation_names)
+	var changed = animation_names.filter(func(n): return n not in requested)
+	var file_names := {}
+	for anim_name in animation_names:
+		file_names[anim_name] = str(anim_name)
+		if anim_name in changed:
+			var same = func(n): return _plain_animation_name(n) == _plain_animation_name(anim_name)
+			var matches = lost.filter(same)
+			if matches.size() == 1 and changed.filter(same).size() == 1:
+				file_names[anim_name] = matches[0]
+	return file_names
+
+func _plain_animation_name(anim_name: String) -> String:
+	var plain := RegEx.create_from_string("(?i)[-_$.:@/\"%](loop_mode|loop|cycle)(?=[\\d\\s_]*$)").sub(anim_name, "")
+	return RegEx.create_from_string("[.:@/\"%,\\[_]").sub(plain, "", true)
 
 # 将网格实例中的网格和材质转为本地资源
 func _make_mesh_local(mesh_instance):
@@ -934,20 +1019,18 @@ func _count_children(node):
 	return count
 
 func _import_zip(file_path, name):
-	print("Starting ZIP file processing: ", file_path, " name: ", name)
+	print("Starting ZIP file processing")
 	
 	var zip_reader = ZIPReader.new()
 	var err = zip_reader.open(file_path)
 	
 	if err != OK:
-		print("ERROR: Cannot open ZIP file: ", err)
-		return
+		return "the zip file cannot be read"
 
 	var files_in_zip = zip_reader.get_files()
 	if files_in_zip.is_empty():
-		print("WARNING: ZIP file is empty.")
 		zip_reader.close()
-		return
+		return "the zip file is empty"
 
 	# Extract into the model's own folder (the directory the downloaded zip was
 	# saved into by _on_download_completed), so the FBX and its textures land
@@ -957,18 +1040,14 @@ func _import_zip(file_path, name):
 
 	var dir_access = DirAccess.open("res://")
 	if not dir_access:
-		print("ERROR: Cannot access resource directory")
 		zip_reader.close()
-		return
+		return "cannot access the project folder"
 
 	if not DirAccess.dir_exists_absolute(extract_path):
 		err = dir_access.make_dir_recursive(extract_path)
 		if err != OK:
-			print("ERROR: Cannot create extraction directory: ", extract_path, " error code: ", err)
 			zip_reader.close()
-			return
-
-	print("Extracting to directory: ", extract_path)
+			return "cannot create the model folder"
 
 	var fbx_found = false
 	var extracted_fbx_path = ""
@@ -983,7 +1062,7 @@ func _import_zip(file_path, name):
 		if not DirAccess.dir_exists_absolute(target_dir):
 			err = dir_access.make_dir_recursive(target_dir)
 			if err != OK:
-				print("WARNING: Cannot create subdirectory: ", target_dir, " file: ", file_in_zip)
+				print("WARNING: Cannot create a subdirectory for a file in the zip")
 				continue # 跳过这个文件
 
 		# 写入文件
@@ -991,17 +1070,16 @@ func _import_zip(file_path, name):
 		if file_access:
 			file_access.store_buffer(file_data)
 			file_access.close()
-			print("Extracted: ", target_file_path)
 			
 			# 检查是否是FBX文件
 			if file_in_zip.get_extension().to_lower() == "fbx":
 				fbx_found = true
 				extracted_fbx_path = target_file_path
 		else:
-			print("ERROR: Cannot write extracted file: ", target_file_path)
+			print("ERROR: Cannot write a file from the zip")
 
 	zip_reader.close()
-	print("ZIP file extraction complete: ", extract_path)
+	print("ZIP file extraction complete")
 	
 	# 不手动调用 filesystem.scan()，让 Godot 自动检测新文件
 	# 这样可以避免与自动导入冲突产生的 "Task 'reimport' already exists" 错误
@@ -1009,17 +1087,14 @@ func _import_zip(file_path, name):
 
 	# 如果在ZIP中找到FBX文件，则导入它
 	if fbx_found:
-		print("FBX file found in ZIP, starting import: ", extracted_fbx_path)
+		print("FBX file found in ZIP, starting import")
 		# 调用 _wait_for_file_recognition 等待FBX文件被识别
 		_wait_for_file_recognition(extracted_fbx_path)
-	else:
-		print("WARNING: No FBX model found in ZIP. Skipping model import.")
 	
 	# 删除原始的（可能错误命名的）ZIP文件
 	var remove_err = DirAccess.remove_absolute(file_path)
 	if remove_err == OK:
-		print("Successfully deleted original ZIP file: ", file_path)
+		print("Successfully deleted original ZIP file")
 	else:
-		print("ERROR: Failed to delete original ZIP file: ", file_path, " error code: ", remove_err)
-
-	
+		print("ERROR: Failed to delete original ZIP file, error code: ", remove_err)
+	return "" if fbx_found else "the zip has no FBX model"
