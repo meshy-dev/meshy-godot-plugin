@@ -223,7 +223,7 @@ func _on_run_bridge_pressed():
 	
 	if bridge_running:
 		# start server
-		var error = tcp_server.listen(server_port)
+		var error = tcp_server.listen(server_port, "127.0.0.1")
 		if error != OK:
 			print("ERROR: cannot start server: ", error)
 			bridge_running = false

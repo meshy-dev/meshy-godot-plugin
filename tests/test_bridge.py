@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -186,6 +187,20 @@ class BridgeTest(unittest.TestCase):
         self.assertIn(f'version="{status["plugin_version"]}"', (PLUGIN / "plugin.cfg").read_text())
         version = subprocess.run([GODOT, "--version"], capture_output=True, text=True).stdout
         self.assertTrue(version.startswith(status["version"].split("-")[0]), (version, status["version"]))
+        self.assertEqual(self.request("GET", "/status?t=1")[:2], (200, status))
+
+    def test_only_this_computer_can_connect(self):
+        for host in ("localhost", "127.0.0.1"):
+            with urllib.request.urlopen(f"http://{host}:{self.port}/status") as r:
+                self.assertEqual(json.load(r)["dcc"], "godot")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            try:
+                probe.connect(("192.0.2.1", 9))  # sends nothing, only picks this computer's own address
+            except OSError:
+                self.skipTest("this computer has no network address")
+            address = probe.getsockname()[0]
+        with self.assertRaises(OSError):
+            socket.create_connection((address, self.port), timeout=5)
 
     def test_all_animations_are_imported_and_reported(self):
         # Godot replaces ":" in names and cuts "_loop"; the names in the file are reported anyway.
