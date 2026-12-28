@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -186,6 +187,20 @@ class BridgeTest(unittest.TestCase):
         self.assertIn(f'version="{status["plugin_version"]}"', (PLUGIN / "plugin.cfg").read_text())
         version = subprocess.run([GODOT, "--version"], capture_output=True, text=True).stdout
         self.assertTrue(version.startswith(status["version"].split("-")[0]), (version, status["version"]))
+        self.assertEqual(self.request("GET", "/status?t=1")[:2], (200, status))
+
+    def test_only_this_computer_can_connect(self):
+        for host in ("localhost", "127.0.0.1"):
+            with urllib.request.urlopen(f"http://{host}:{self.port}/status") as r:
+                self.assertEqual(json.load(r)["dcc"], "godot")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            try:
+                probe.connect(("192.0.2.1", 9))  # sends nothing, only picks this computer's own address
+            except OSError:
+                self.skipTest("this computer has no network address")
+            address = probe.getsockname()[0]
+        with self.assertRaises(OSError):
+            socket.create_connection((address, self.port), timeout=5)
 
     def test_all_animations_are_imported_and_reported(self):
         # Godot replaces ":" in names and cuts "_loop"; the names in the file are reported anyway.
@@ -206,8 +221,25 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(len(self.saved_models()["Meshy_Similar"]["animations"]), 3)
 
     def test_missing_animations_show_in_the_counts(self):
-        result = self.import_model(make_glb(["walk"]), animation_names=["walk", "run"])
-        self.assertEqual((result["imported_animation_count"], result["expected_animation_count"]), (1, 2))
+        cases = (
+            (["walk"], ["walk", "run"], 1),
+            (["walk", "jump"], ["walk", "run"], 1),  # "jump" does not make up for "run"
+            (["walk", "rest"], ["walk"], 1),
+            (["walk1"], ["walk2"], 0),
+            (["walk", "walk1"], ["walk", "walk_cycle"], 1),  # Godot numbers from 2
+            (["walk2"], ["walk/", "walk:"], 0),  # "walk" is not taken
+        )
+        for held, requested, count in cases:
+            with self.subTest(held=held, requested=requested):
+                result = self.import_model(make_glb(held), animation_names=requested)
+                self.assertEqual((result["imported_animation_count"], result["expected_animation_count"]), (count, len(requested)))
+                self.assertCountEqual(result["imported_animations"], held)
+
+    def test_animations_godot_had_to_rename_still_count(self):
+        for names in (["a/b", "a:b"], ["a/b", "a:b", "a_b"], ["walk", "walk"], ["run_loop", "run"], ["walk1", "walk1"]):
+            with self.subTest(names):
+                result = self.import_model(make_glb(names), animation_names=[*names, "jump"])
+                self.assertEqual((result["imported_animation_count"], result["expected_animation_count"]), (len(names), len(names) + 1))
 
     def test_without_a_name_list_nothing_is_expected_or_removed(self):
         for i, fields in enumerate(({}, {"animation_names": None}, {"animation_names": "walk"}, {"animation_names": [1]})):

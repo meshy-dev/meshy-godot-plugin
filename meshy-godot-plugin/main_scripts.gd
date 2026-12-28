@@ -223,7 +223,7 @@ func _on_run_bridge_pressed():
 	
 	if bridge_running:
 		# start server
-		var error = tcp_server.listen(server_port)
+		var error = tcp_server.listen(server_port, "127.0.0.1")
 		if error != OK:
 			print("ERROR: cannot start server: ", error)
 			bridge_running = false
@@ -674,8 +674,9 @@ func _continue_import(file_path: String) -> void:
 	if error == "":
 		var result = {"status": "ok", "imported_animations": _imported_animations.duplicate(), "imported_animation_count": _imported_animations.size()}
 		if _requested_animations != null:
+			result["imported_animation_count"] = _count_requested(_imported_animations, _requested_animations)
 			result["expected_animation_count"] = _requested_animations.size()
-			var missing = _requested_animations.filter(func(n): return n not in _imported_animations).size()
+			var missing = _requested_animations.size() - result["imported_animation_count"]
 			if missing > 0:
 				push_warning("Meshy: %d of %d animations are missing" % [missing, _requested_animations.size()])
 		_import_results.update(_import_id, result)
@@ -981,6 +982,29 @@ func _file_animation_names(animation_names: Array) -> Dictionary:
 			if matches.size() == 1 and changed.filter(same).size() == 1:
 				file_names[anim_name] = matches[0]
 	return file_names
+
+# How many of the requested animations arrived. One that kept Godot's form still counts: it came
+# from the file, only its original name cannot be told.
+func _count_requested(imported: Array, requested: Array) -> int:
+	var missing = requested.duplicate()
+	var changed = []
+	for anim_name in imported:
+		if anim_name in missing:
+			missing.erase(anim_name)
+		else:
+			changed.append(anim_name)
+	for anim_name in changed:
+		var plain = _plain_animation_name(anim_name)
+		for original in missing:
+			var wanted = _plain_animation_name(original)
+			# Godot numbers a name that is taken, starting at 2.
+			var numbered = func(taken):
+				var number: String = anim_name.trim_prefix(taken)
+				return _plain_animation_name(taken) == wanted and taken + number == anim_name and number == str(number.to_int()) and number.to_int() > 1
+			if plain == wanted or imported.any(numbered):
+				missing.erase(original)
+				break
+	return requested.size() - missing.size()
 
 func _plain_animation_name(anim_name: String) -> String:
 	var plain := RegEx.create_from_string("(?i)[-_$.:@/\"%](loop_mode|loop|cycle)(?=[\\d\\s_]*$)").sub(anim_name, "")
