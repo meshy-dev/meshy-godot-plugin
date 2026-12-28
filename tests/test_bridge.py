@@ -206,8 +206,23 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(len(self.saved_models()["Meshy_Similar"]["animations"]), 3)
 
     def test_missing_animations_show_in_the_counts(self):
-        result = self.import_model(make_glb(["walk"]), animation_names=["walk", "run"])
-        self.assertEqual((result["imported_animation_count"], result["expected_animation_count"]), (1, 2))
+        cases = (
+            (["walk"], ["walk", "run"], 1),
+            (["walk", "jump"], ["walk", "run"], 1),  # "jump" does not make up for "run"
+            (["walk", "rest"], ["walk"], 1),
+            (["walk1"], ["walk2"], 0),
+        )
+        for held, requested, count in cases:
+            with self.subTest(held=held, requested=requested):
+                result = self.import_model(make_glb(held), animation_names=requested)
+                self.assertEqual((result["imported_animation_count"], result["expected_animation_count"]), (count, len(requested)))
+                self.assertCountEqual(result["imported_animations"], held)
+
+    def test_animations_godot_had_to_rename_still_count(self):
+        for names in (["a/b", "a:b"], ["a/b", "a:b", "a_b"], ["walk", "walk"], ["run_loop", "run"]):
+            with self.subTest(names):
+                result = self.import_model(make_glb(names), animation_names=[*names, "jump"])
+                self.assertEqual((result["imported_animation_count"], result["expected_animation_count"]), (len(names), len(names) + 1))
 
     def test_without_a_name_list_nothing_is_expected_or_removed(self):
         for i, fields in enumerate(({}, {"animation_names": None}, {"animation_names": "walk"}, {"animation_names": [1]})):
