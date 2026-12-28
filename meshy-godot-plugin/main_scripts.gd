@@ -997,10 +997,11 @@ func _count_requested(imported: Array, requested: Array) -> int:
 		var plain = _plain_animation_name(anim_name)
 		for original in missing:
 			var wanted = _plain_animation_name(original)
-			# Godot numbers names that became equal.
-			var numbered = plain.begins_with(wanted) and plain.trim_prefix(wanted).is_valid_int()
-			var shared = requested.filter(func(n): return _plain_animation_name(n) == wanted).size() > 1
-			if plain == wanted or (numbered and shared):
+			# Godot numbers a name that is taken, starting at 2.
+			var numbered = func(taken):
+				var number: String = anim_name.trim_prefix(taken)
+				return _plain_animation_name(taken) == wanted and taken + number == anim_name and number == str(number.to_int()) and number.to_int() > 1
+			if plain == wanted or imported.any(numbered):
 				missing.erase(original)
 				break
 	return requested.size() - missing.size()

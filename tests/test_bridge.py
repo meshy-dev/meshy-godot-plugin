@@ -211,6 +211,8 @@ class BridgeTest(unittest.TestCase):
             (["walk", "jump"], ["walk", "run"], 1),  # "jump" does not make up for "run"
             (["walk", "rest"], ["walk"], 1),
             (["walk1"], ["walk2"], 0),
+            (["walk", "walk1"], ["walk", "walk_cycle"], 1),  # Godot numbers from 2
+            (["walk2"], ["walk/", "walk:"], 0),  # "walk" is not taken
         )
         for held, requested, count in cases:
             with self.subTest(held=held, requested=requested):
@@ -219,7 +221,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertCountEqual(result["imported_animations"], held)
 
     def test_animations_godot_had_to_rename_still_count(self):
-        for names in (["a/b", "a:b"], ["a/b", "a:b", "a_b"], ["walk", "walk"], ["run_loop", "run"]):
+        for names in (["a/b", "a:b"], ["a/b", "a:b", "a_b"], ["walk", "walk"], ["run_loop", "run"], ["walk1", "walk1"]):
             with self.subTest(names):
                 result = self.import_model(make_glb(names), animation_names=[*names, "jump"])
                 self.assertEqual((result["imported_animation_count"], result["expected_animation_count"]), (len(names), len(names) + 1))
